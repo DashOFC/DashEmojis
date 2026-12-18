@@ -1,0 +1,33 @@
+name: Build EmojiMod
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 6.0.x
+
+      - name: Listar DLLs
+        run: dir libs
+        shell: cmd
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Build
+        run: dotnet build -c Release --no-restore
+
+      - name: Enviar DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: EmojiMod
+          path: '**/bin/Release/**/EmojiMod.dll'
