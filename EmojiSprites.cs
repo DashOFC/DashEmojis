@@ -44,7 +44,7 @@ namespace EmojiMod
             return sprite;
         }
 
-        // Circulo escuro e translucido que fica atras da roda
+        // Circulo claro e translucido que fica atras da roda
         public static Sprite Circle()
         {
             if (_circle != null) return _circle;
@@ -59,8 +59,8 @@ namespace EmojiMod
                     float d = Mathf.Sqrt((x - c) * (x - c) + (y - c) * (y - c)) / c;
                     float a = d <= 0.96f ? 1f : Mathf.Clamp01((1f - d) / 0.04f);
                     int i = (y * s + x) * 4;
-                    raw[i] = 20; raw[i + 1] = 20; raw[i + 2] = 26;
-                    raw[i + 3] = (byte)(a * 190f);
+                    raw[i] = 232; raw[i + 1] = 237; raw[i + 2] = 250;
+                    raw[i + 3] = (byte)(a * 150f);
                 }
             }
 
