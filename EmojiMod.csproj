@@ -13,7 +13,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Reference Include="libs\*.dll" Private="false" />
+    <Reference Include="**\*.dll" Exclude="bin\**;obj\**" Private="false" />
   </ItemGroup>
 
 </Project>
