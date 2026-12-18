@@ -37,11 +37,15 @@ namespace EmojiMod
 
             try
             {
-                var type = (EmojiType)reader.ReadByte();
+                byte rawType = reader.ReadByte();
                 float x = reader.ReadSingle();
                 float y = reader.ReadSingle();
                 float dur = reader.ReadByte() / 10f;
-                EmojiManager.ShowRemote(__instance, type, new Vector2(x, y), dur);
+
+                if (rawType == EmojiConfig.CancelCode)
+                    EmojiManager.CancelRemote(__instance);
+                else
+                    EmojiManager.ShowRemote(__instance, (EmojiType)rawType, new Vector2(x, y), dur);
             }
             catch (System.Exception e)
             {

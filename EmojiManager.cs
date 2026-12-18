@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using TMPro;
 using UnityEngine;
 
 namespace EmojiMod
@@ -11,12 +12,14 @@ namespace EmojiMod
         public SpriteRenderer Sr;
         public float Born;
         public float Until;
-        public Vector2 Target;      // usado pelo emoji de apontar
-        public bool FollowMouse;    // so no jogador local, no PC
+        public Vector2 Target;      // usado pela mao de apontar
+        public bool FollowMouse;    // so no jogador local
     }
 
     internal static class EmojiManager
     {
+        private const float Forever = 1e9f;
+
         private static readonly Dictionary<byte, ActiveEmoji> _active = new Dictionary<byte, ActiveEmoji>();
 
         private static GameObject _btnGo;
@@ -26,13 +29,14 @@ namespace EmojiMod
         private static readonly SpriteRenderer[] _wheelIcons = new SpriteRenderer[EmojiConfig.Count];
         private static bool _open;
 
+        private static TextMeshPro _credit;
+        private static Vector3 _creditBase;
+        private static TextMeshPro _hint;
+        private static Vector3 _hintBase;
+
         private static float _nextAllowed;
-        private static bool _pointArmed;     // celular: esperando o toque para apontar
-        private static float _armUntil;
         private static float _lastNet;
         private static string _lastAnchorLog = "";
-
-        private static bool IsMobile => Application.isMobilePlatform;
 
         // ---------------------------------------------------------------- Estado do jogo
 
@@ -64,6 +68,36 @@ namespace EmojiMod
             return true;
         }
 
+        // Camada que so a camera da interface desenha (o botao nao aparece no mapa)
+        private static int UiLayer(HudManager hud)
+        {
+            int pref = LayerMask.NameToLayer("UI");
+            if (hud == null || hud.UICamera == null || Camera.main == null) return pref >= 0 ? pref : 5;
+
+            int only = hud.UICamera.cullingMask & ~Camera.main.cullingMask;
+            if (pref >= 0 && (only & (1 << pref)) != 0) return pref;
+            for (int i = 0; i < 32; i++)
+                if ((only & (1 << i)) != 0) return i;
+            return pref >= 0 ? pref : 5;
+        }
+
+        // Camada que so a camera do jogo desenha (emojis e roda nao aparecem na interface)
+        private static int WorldLayer(HudManager hud)
+        {
+            if (hud == null || hud.UICamera == null || Camera.main == null) return 0;
+
+            int only = Camera.main.cullingMask & ~hud.UICamera.cullingMask;
+            if ((only & 1) != 0) return 0;
+            for (int i = 0; i < 32; i++)
+                if ((only & (1 << i)) != 0) return i;
+            return 0;
+        }
+
+        private static bool ChatOpen(HudManager hud)
+        {
+            return hud.Chat != null && hud.Chat.IsOpenOrOpening;
+        }
+
         // ---------------------------------------------------------------- Loop principal
 
         public static void Tick()
@@ -77,16 +111,27 @@ namespace EmojiMod
             {
                 if (_active.Count > 0 || _open) ClearAll();
                 HideButton();
+                HideHint();
                 return;
             }
 
-            UpdateWorldEmojis(lp);
+            bool can = CanUse(lp);
 
-            if (!CanUse(lp))
+            // Mao de apontar: cancela com a tecla X, ou sozinha se voce nao pode mais usar emotes
+            ActiveEmoji mine;
+            bool pointing = _active.TryGetValue(lp.PlayerId, out mine) && mine.Type == EmojiType.Apontar;
+            if (pointing && (!can || (Input.GetKeyDown(EmojiConfig.CancelKey) && !ChatOpen(hud))))
             {
-                CloseWheel();
+                CancelPointing(lp);
+                pointing = false;
+            }
+
+            UpdateWorldEmojis(lp);
+            UpdateHint(hud, pointing && can);
+
+            if (!can)
+            {
                 HideButton();
-                _pointArmed = false;
                 return;
             }
 
@@ -95,28 +140,21 @@ namespace EmojiMod
             Transform anchor = ChooseAnchor(hud, impostor);
             if (anchor == null)
             {
-                CloseWheel();
                 HideButton();
                 return;
             }
-            ShowButton(anchor);
+            ShowButton(hud, anchor);
 
-            Vector2 screenPos;
-            bool down = PointerDown(out screenPos);
+            if (_open) UpdateWheelTransform(lp);
+            if (_open) UpdateWheelHover();
 
-            if (_open)
+            if (Input.GetMouseButtonDown(0))
             {
-                UpdateWheelTransform(lp);
-                UpdateWheelHover();
-            }
-
-            if (down)
-            {
-                Vector3 ui = hud.UICamera.ScreenToWorldPoint(new Vector3(screenPos.x, screenPos.y, 0f));
+                Vector3 ui = hud.UICamera.ScreenToWorldPoint(Input.mousePosition);
 
                 if (_open)
                 {
-                    Vector3 world = Camera.main.ScreenToWorldPoint(new Vector3(screenPos.x, screenPos.y, 0f));
+                    Vector3 world = Camera.main.ScreenToWorldPoint(Input.mousePosition);
                     int idx = HitWheel(world);
                     CloseWheel();
                     if (idx >= 0) Select(lp, idx);
@@ -125,45 +163,15 @@ namespace EmojiMod
                 {
                     OpenWheel(lp);
                 }
-                else if (IsMobile)
-                {
-                    HandleMobileTap(hud, lp, screenPos, ui);
-                }
             }
 
-            // Apontar no PC: o emoji do jogador local segue o mouse
-            ActiveEmoji mine;
-            if (_active.TryGetValue(lp.PlayerId, out mine) && mine.FollowMouse && Time.time - _lastNet > 0.12f)
+            // A mao de apontar do jogador local segue o mouse: avisa os outros jogadores
+            if (pointing && _active.TryGetValue(lp.PlayerId, out mine) && mine.FollowMouse
+                && Time.time - _lastNet > 0.12f)
             {
                 _lastNet = Time.time;
                 EmojiNet.Send(EmojiType.Apontar, mine.Target, 8, false);
             }
-        }
-
-        // ---------------------------------------------------------------- Entrada (mouse e toque)
-
-        private static bool PointerDown(out Vector2 pos)
-        {
-            pos = Vector2.zero;
-            if (Input.touchCount > 0)
-            {
-                for (int i = 0; i < Input.touchCount; i++)
-                {
-                    Touch t = Input.GetTouch(i);
-                    if (t.phase == TouchPhase.Began)
-                    {
-                        pos = t.position;
-                        return true;
-                    }
-                }
-                return false;
-            }
-            if (Input.GetMouseButtonDown(0))
-            {
-                pos = Input.mousePosition;
-                return true;
-            }
-            return false;
         }
 
         private static bool Hit(SpriteRenderer sr, Vector3 world)
@@ -171,6 +179,77 @@ namespace EmojiMod
             if (sr == null || !sr.gameObject.activeInHierarchy) return false;
             Bounds b = sr.bounds;
             return world.x >= b.min.x && world.x <= b.max.x && world.y >= b.min.y && world.y <= b.max.y;
+        }
+
+        // ---------------------------------------------------------------- Textos (credito e aviso)
+
+        private static TextMeshPro MakeLabel(HudManager hud, string name, float fontSize)
+        {
+            // Clona o texto de um botao so para herdar a fonte do jogo
+            var src = hud.KillButton != null ? hud.KillButton.buttonLabelText : null;
+            if (src == null) return null;
+
+            var t = Object.Instantiate(src, hud.transform);
+            t.gameObject.name = name;
+            t.gameObject.layer = UiLayer(hud);
+            t.alignment = TextAlignmentOptions.Center;
+            t.enableWordWrapping = false;
+            t.fontSize = fontSize;
+
+            var translator = t.GetComponent<TextTranslatorTMP>();
+            if (translator != null) Object.Destroy(translator);
+            return t;
+        }
+
+        // "Feito por Dash" (Dash em ciano), fixo em cima do botao de emoji
+        private static void UpdateCredit(HudManager hud, Transform parent, Vector3 buttonLocalPos, float scale)
+        {
+            if (_credit == null)
+            {
+                _credit = MakeLabel(hud, "EmojiCredit", EmojiConfig.CreditFontSize);
+                if (_credit == null) return;
+                _credit.text = "Feito por <color=#00FFFF>Dash</color>";
+                _creditBase = _credit.transform.localScale;
+            }
+
+            _credit.gameObject.SetActive(true);
+            _credit.gameObject.layer = UiLayer(hud);
+            if (_credit.transform.parent != parent) _credit.transform.SetParent(parent, false);
+
+            _credit.transform.localPosition = new Vector3(
+                buttonLocalPos.x, buttonLocalPos.y + EmojiConfig.CreditOffsetY * scale, buttonLocalPos.z - 0.1f);
+            _credit.transform.localScale = _creditBase * scale;
+        }
+
+        // "Aperte X para cancelar o emote" em baixo da tela
+        private static void UpdateHint(HudManager hud, bool show)
+        {
+            if (!show)
+            {
+                HideHint();
+                return;
+            }
+
+            if (_hint == null)
+            {
+                _hint = MakeLabel(hud, "EmojiHint", EmojiConfig.HintFontSize);
+                if (_hint == null) return;
+                _hint.text = "Aperte " + EmojiConfig.CancelKey + " para cancelar o emote";
+                _hintBase = _hint.transform.localScale;
+            }
+
+            _hint.gameObject.SetActive(true);
+
+            float uiSize = hud.UICamera.orthographicSize;
+            float k = uiSize / EmojiConfig.BaseCameraSize;
+            float zPos = hud.KillButton != null ? hud.KillButton.transform.localPosition.z : -10f;
+            _hint.transform.localPosition = new Vector3(0f, -uiSize * EmojiConfig.HintY, zPos);
+            _hint.transform.localScale = _hintBase * k;
+        }
+
+        private static void HideHint()
+        {
+            if (_hint != null) _hint.gameObject.SetActive(false);
         }
 
         // ---------------------------------------------------------------- Botao que abre a roda
@@ -202,7 +281,7 @@ namespace EmojiMod
             return anchor;
         }
 
-        private static void ShowButton(Transform anchor)
+        private static void ShowButton(HudManager hud, Transform anchor)
         {
             if (_btnGo == null)
             {
@@ -213,19 +292,30 @@ namespace EmojiMod
             }
 
             _btnGo.SetActive(true);
-            _btnGo.layer = anchor.gameObject.layer;   // mesma camera da interface
+            _btnGo.layer = UiLayer(hud);   // so a camera da interface desenha
 
-            // Segue o botao de referencia (sem ser filho dele)
+            // O botao fica na mesma hierarquia do botao de Usar / Matar (como "irmao" dele),
+            // entao se move junto com a interface e fica fixo na tela.
+            Transform parent = anchor.parent;
+            if (_btnGo.transform.parent != parent) _btnGo.transform.SetParent(parent, false);
+
             float s = Mathf.Clamp(Mathf.Abs(anchor.lossyScale.x), 0.5f, 2f);
-            Vector3 ap = anchor.position;
-            _btnGo.transform.position = new Vector3(ap.x, ap.y + EmojiConfig.ButtonOffsetY * s, ap.z - 0.5f);
-            _btnGo.transform.localScale = Vector3.one * (EmojiConfig.ButtonSize * s);
+            float ps = parent != null ? Mathf.Max(0.0001f, Mathf.Abs(parent.lossyScale.x)) : 1f;
+            float k = s / ps;
+
+            Vector3 lp = anchor.localPosition;
+            Vector3 pos = new Vector3(lp.x, lp.y + EmojiConfig.ButtonOffsetY * k, lp.z - 0.5f);
+            _btnGo.transform.localPosition = pos;
+            _btnGo.transform.localScale = Vector3.one * (EmojiConfig.ButtonSize * k);
+
+            UpdateCredit(hud, parent, pos, k);
         }
 
         private static void HideButton()
         {
             CloseWheel();
             if (_btnGo != null) _btnGo.SetActive(false);
+            if (_credit != null) _credit.gameObject.SetActive(false);
         }
 
         // ---------------------------------------------------------------- Roda de emojis (em volta do personagem)
@@ -246,10 +336,13 @@ namespace EmojiMod
 
         private static void BuildWheel()
         {
+            int layer = WorldLayer(HudManager.Instance);
             _wheelGo = new GameObject("EmojiWheel");
+            _wheelGo.layer = layer;
             Object.DontDestroyOnLoad(_wheelGo);
 
             var bg = new GameObject("bg");
+            bg.layer = layer;
             bg.transform.SetParent(_wheelGo.transform, false);
             var bgSr = bg.AddComponent<SpriteRenderer>();
             bgSr.sprite = EmojiSprites.Circle();
@@ -259,6 +352,7 @@ namespace EmojiMod
             for (int i = 0; i < EmojiConfig.Count; i++)
             {
                 var go = new GameObject("icon" + i);
+                go.layer = layer;
                 go.transform.SetParent(_wheelGo.transform, false);
 
                 float ang = (90f - i * (360f / EmojiConfig.Count)) * Mathf.Deg2Rad;
@@ -291,10 +385,10 @@ namespace EmojiMod
             return -1;
         }
 
-        // No PC, o emoji sob o mouse aumenta um pouco
+        // O emoji sob o mouse aumenta um pouco
         private static void UpdateWheelHover()
         {
-            if (IsMobile || Input.touchCount > 0 || Camera.main == null) return;
+            if (Camera.main == null) return;
             Vector3 world = Camera.main.ScreenToWorldPoint(Input.mousePosition);
             int hover = HitWheel(world);
             for (int i = 0; i < EmojiConfig.Count; i++)
@@ -316,56 +410,16 @@ namespace EmojiMod
 
             if (type == EmojiType.Apontar)
             {
-                if (IsMobile)
-                {
-                    // Celular: espera um toque na tela (fora dos botoes e do joystick)
-                    _pointArmed = true;
-                    _armUntil = Time.time + 6f;
-                }
-                else
-                {
-                    // PC: a mao segue o mouse
-                    Vector2 target = MouseWorld();
-                    var e = Show(lp, type, target, EmojiConfig.PointTime);
-                    e.FollowMouse = true;
-                    EmojiNet.Send(type, target, 8, true);
-                }
+                // A mao segue o mouse e fica ate apertar a tecla de cancelar
+                Vector2 target = MouseWorld();
+                var e = Show(lp, type, target, Forever);
+                e.FollowMouse = true;
+                EmojiNet.Send(type, target, 8, true);
                 return;
             }
 
             Show(lp, type, Vector2.zero, EmojiConfig.ShowTime);
             EmojiNet.Send(type, Vector2.zero, (byte)(EmojiConfig.ShowTime * 10f), true);
-        }
-
-        // Celular: toque na tela define para onde a mao aponta
-        private static void HandleMobileTap(HudManager hud, PlayerControl lp, Vector2 screenPos, Vector3 ui)
-        {
-            if (!_pointArmed || Time.time > _armUntil) return;
-
-            // Andando (joystick em uso): ignora
-            if (hud.joystick != null && hud.joystick.DeltaL.sqrMagnitude > 0.04f) return;
-
-            // Toque em cima de algum botao da tela: ignora
-            if (IsOverHudButton(hud, ui)) return;
-
-            Vector3 w = Camera.main.ScreenToWorldPoint(new Vector3(screenPos.x, screenPos.y, 0f));
-            Vector2 target = new Vector2(w.x, w.y);
-            Show(lp, EmojiType.Apontar, target, EmojiConfig.PointTime);
-            EmojiNet.Send(EmojiType.Apontar, target, (byte)(EmojiConfig.PointTime * 10f), true);
-            _armUntil = Time.time + EmojiConfig.PointTime; // permite apontar de novo enquanto a mao esta na tela
-        }
-
-        private static bool IsOverHudButton(HudManager hud, Vector3 ui)
-        {
-            var list = new Component[] { hud.UseButton, hud.KillButton, hud.ReportButton, hud.SabotageButton };
-            foreach (var c in list)
-            {
-                if (c == null || !c.gameObject.activeInHierarchy) continue;
-                var srs = c.GetComponentsInChildren<SpriteRenderer>();
-                for (int i = 0; i < srs.Length; i++)
-                    if (Hit(srs[i], ui)) return true;
-            }
-            return Hit(_btnSr, ui);
         }
 
         private static Vector2 MouseWorld()
@@ -389,7 +443,19 @@ namespace EmojiMod
                 existing.Until = Time.time + duration + 0.3f;
                 return;
             }
-            Show(pc, type, target, duration);
+            Show(pc, type, target, type == EmojiType.Apontar ? duration + 0.3f : duration);
+        }
+
+        public static void CancelRemote(PlayerControl pc)
+        {
+            if (pc == null || pc.AmOwner) return;
+            Remove(pc.PlayerId);
+        }
+
+        private static void CancelPointing(PlayerControl lp)
+        {
+            Remove(lp.PlayerId);
+            EmojiNet.SendCancel();
         }
 
         private static ActiveEmoji Show(PlayerControl pc, EmojiType type, Vector2 target, float duration)
@@ -406,8 +472,16 @@ namespace EmojiMod
                 Remove(pc.PlayerId);
             }
 
-            e = new ActiveEmoji { Player = pc, Type = type, Target = target, Born = Time.time, Until = Time.time + duration };
+            e = new ActiveEmoji
+            {
+                Player = pc,
+                Type = type,
+                Target = target,
+                Born = Time.time,
+                Until = Time.time + duration,
+            };
             e.Go = new GameObject("Emoji_" + type);
+            e.Go.layer = WorldLayer(HudManager.Instance);
             e.Sr = e.Go.AddComponent<SpriteRenderer>();
             e.Sr.sprite = EmojiSprites.Get((int)type);
             e.Sr.sortingOrder = EmojiConfig.WorldSortingOrder;   // sempre na frente de tudo no mapa
@@ -429,19 +503,18 @@ namespace EmojiMod
             foreach (var e in _active.Values)
                 if (e.Go != null) Object.Destroy(e.Go);
             _active.Clear();
-            _pointArmed = false;
             CloseWheel();
+            HideHint();
         }
 
-        // Um emoji de outro jogador so aparece se voce consegue ver esse jogador
+        // Um emoji de outro jogador so aparece se voce consegue ver aquele jogador
         // (dentro do seu raio de visao e sem parede no meio). Assim ele nao entrega onde o jogador esta.
-        private static bool CanSee(PlayerControl lp, PlayerControl other)
+        private static bool CanSee(PlayerControl lp, Vector2 point)
         {
             try
             {
                 Vector2 a = lp.GetTruePosition();
-                Vector2 b = other.GetTruePosition();
-                Vector2 d = b - a;
+                Vector2 d = point - a;
                 float dist = d.magnitude;
 
                 float radius = ShipStatus.Instance.CalculateLightRadius(lp.Data);
@@ -475,7 +548,10 @@ namespace EmojiMod
                     continue;
                 }
 
-                bool visible = pc.AmOwner || CanSee(lp, pc);
+                bool pointing = e.Type == EmojiType.Apontar;
+                Vector3 p = pc.transform.position;
+
+                bool visible = pc.AmOwner || CanSee(lp, new Vector2(p.x, p.y));
                 e.Go.SetActive(visible);
                 if (!visible) continue;
 
@@ -485,13 +561,11 @@ namespace EmojiMod
                 // Entrada com "pulinho" e saida suave
                 float t = Mathf.Clamp01(age / 0.2f);
                 float pop = 1f + 2.2f * Mathf.Pow(t - 1f, 3f) + 1.2f * Mathf.Pow(t - 1f, 2f);
-                float scale = EmojiConfig.WorldIconSize * Mathf.Max(0.01f, pop);
-                e.Go.transform.localScale = Vector3.one * scale;
+                float size = pointing ? EmojiConfig.PointIconSize : EmojiConfig.WorldIconSize;
+                e.Go.transform.localScale = Vector3.one * (size * Mathf.Max(0.01f, pop));
                 e.Sr.color = new Color(1f, 1f, 1f, Mathf.Clamp01(left / 0.4f));
 
-                Vector3 p = pc.transform.position;
-
-                if (e.Type == EmojiType.Apontar)
+                if (pointing)
                 {
                     if (e.FollowMouse) e.Target = MouseWorld();
 
@@ -513,13 +587,14 @@ namespace EmojiMod
 
                     e.Go.transform.position = new Vector3(
                         p.x + dir.x * EmojiConfig.PointDistance,
-                        p.y + dir.y * EmojiConfig.PointDistance + 0.25f,
+                        p.y + dir.y * EmojiConfig.PointDistance + EmojiConfig.PointOffsetY,
                         -5f);
                     e.Go.transform.rotation = Quaternion.Euler(0f, 0f, angle);
                 }
                 else
                 {
-                    float bob = Mathf.Sin(age * 4f) * 0.05f;
+                    // Fica acima do personagem e acompanha ele
+                    float bob = Mathf.Sin(age * 4f) * 0.04f;
                     e.Go.transform.position = new Vector3(p.x, p.y + EmojiConfig.HeadOffsetY + bob, -5f);
                     e.Go.transform.rotation = Quaternion.identity;
                 }
